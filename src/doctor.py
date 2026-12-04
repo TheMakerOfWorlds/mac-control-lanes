@@ -190,7 +190,9 @@ def check_remote_debugging(chrome, state_path):
         return "not_listening"
 
 
-def main():
+def main(update_mode=None):
+    if update_mode is None:
+        update_mode = bool(os.environ.get("MCL_DOCTOR_UPDATE") or os.environ.get("MCL_UPDATE_LOCKED"))
     failures = []
 
     def check(ok, description):
@@ -256,9 +258,17 @@ def main():
         for key, row in cfg.get("profiles", {}).items():
             profile = CHROME / row["directory"]
             try:
-                check(stat.S_ISDIR(profile.stat().st_mode), f"{key} profile exists")
+                if stat.S_ISDIR(profile.stat().st_mode):
+                    check(True, f"{key} profile exists")
+                elif update_mode:
+                    print(f"WARN {key} profile missing (skipped during auto-update)")
+                else:
+                    check(False, f"{key} profile exists")
             except FileNotFoundError:
-                check(False, f"{key} profile exists")
+                if update_mode:
+                    print(f"WARN {key} profile missing (skipped during auto-update)")
+                else:
+                    check(False, f"{key} profile exists")
             except PermissionError:
                 print(f"INFO {key} profile not checked (macOS blocks this process from Chrome data)")
             if transport != "extension":
@@ -279,6 +289,9 @@ def main():
                 print(f"INFO {key} Playwright Extension not checked (macOS blocks this process from Chrome data)")
             elif not present and cdp_state in ("connected", "listening", "pending"):
                 print(f"INFO {key} Playwright Extension absent (CDP {cdp_state})")
+            elif not present and update_mode:
+                # Auto-updates never install Chrome extensions; rolling back cannot add them.
+                print(f"WARN {key} Playwright Extension not installed (run ./install.sh to bootstrap)")
             else:
                 check(present, f"{key} Playwright Extension files present")
             path = paths["tokens_dir"] / row["directory"]

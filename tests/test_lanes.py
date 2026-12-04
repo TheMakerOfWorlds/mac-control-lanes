@@ -834,3 +834,95 @@ class LanesTest(unittest.TestCase):
         self.assertIn("autofill", md)
         for forbidden in ("browser_wait_for", "never click", "solve/bypass", "wait for the human"):
             self.assertNotIn(forbidden, md.lower())
+
+    def test_install_resolves_recorded_node_npm_and_launchd_path(self):
+        import install as install_mod
+        import plistlib
+
+        data = self.home / "data"
+        data.mkdir(mode=0o700)
+        custom_bin = self.home / "custom-node/bin"
+        custom_bin.mkdir(parents=True)
+        fake_node = custom_bin / "node"
+        fake_npm = custom_bin / "npm"
+        for exe in (fake_node, fake_npm):
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o700)
+        (data / "runtime.json").write_text(json.dumps({"node": str(fake_node)}))
+
+        npm_cmd, npm_env = install_mod._npm_command_and_env(data_dir=data, base_env={"PATH": "/usr/bin:/bin"})
+        self.assertEqual(npm_cmd, str(fake_npm))
+        self.assertEqual(npm_env["PATH"].split(os.pathsep)[0], str(custom_bin))
+
+        # A deleted recorded node falls back cleanly without prepending a missing path.
+        (data / "runtime.json").write_text(json.dumps({"node": str(self.home / "gone/bin/node")}))
+        fallback_cmd, fallback_env = install_mod._npm_command_and_env(data_dir=data, base_env={"PATH": "/usr/bin:/bin"})
+        self.assertNotIn(str(self.home / "gone/bin"), fallback_env["PATH"])
+        self.assertTrue(fallback_cmd.endswith("npm"))
+
+        # launchd plist includes non-default node bin dir and does not duplicate default entries.
+        (data / "runtime.json").write_text(json.dumps({"node": str(fake_node)}))
+        plist_path = self.home / "Library/LaunchAgents/com.mac-control-lanes.autoupdate.plist"
+        with (patch.multiple(install_mod, DATA=data, CURRENT=data / "current", LAUNCHD_PLIST=plist_path),
+              patch.object(install_mod.subprocess, "run") as run_mock):
+            install_mod.install_launchd_agent()
+            loaded = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(loaded["EnvironmentVariables"]["PATH"].split(os.pathsep)[0], str(custom_bin))
+            install_mod.install_launchd_agent(node="/usr/bin/node")
+            loaded_default = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(loaded_default["EnvironmentVariables"]["PATH"], install_mod.DEFAULT_LAUNCHD_PATH)
+            self.assertTrue(run_mock.called)
+
+    def test_doctor_update_mode_warns_on_unpaired_profiles_but_keeps_runtime_failures(self):
+        self.config.write_text(
+            'desktop=false\nchrome_transport="extension"\n'
+            '[profiles.paired]\ndirectory="Default"\n'
+            '[profiles.unpaired]\ndirectory="Profile 1"\n'
+            '[profiles.removed]\ndirectory="Profile 2"\n'
+        )
+        cfg = settings.load(self.config)
+        data = self.home / "data"
+        data.mkdir(mode=0o700)
+        chrome = self.home / "Chrome"
+        ext_dir = chrome / "Default/Extensions/mmlmfjhmonkocbjadbfplnigmagldckm/1.0"
+        ext_dir.mkdir(parents=True)
+        (ext_dir / "manifest.json").write_text('{"manifest_version":3}')
+        (chrome / "Profile 1").mkdir(parents=True)
+        (data / "runtime.json").write_text('{"node":"/bin/sh"}')
+        (data / "current").symlink_to(ROOT)
+        for pkg, version in (("patchright-core", "1.64.3"), ("@playwright/mcp", "0.0.85")):
+            manifest = data / "deps/node_modules" / pkg / "package.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({"version": version}))
+        for exe in ("agent-chrome-mcp", "agent-remote-mcp", "pair-chrome"):
+            (data / exe).symlink_to("/bin/sh")
+
+        with (patch.multiple(settings, DATA=data, CHROME=chrome, CONF=self.config.parent, TOKENS=self.config.parent / "chrome-tokens"),
+              patch.multiple(doctor, CONFIG=self.config, CURRENT=data / "current", load=lambda **_: cfg, DATA=data,
+                             HOME=self.home, NATIVE_MESSAGING_DIR=chrome / "NativeMessagingHosts", BIN=data, DEPS=data / "deps",
+                             CHROME=chrome, LAUNCHD_PLIST=data / "no-agent"),
+              patch.object(sys, "platform", "darwin"), patch.object(client_sync, "plan", return_value=[]),
+              patch.object(doctor, "check_helper")):
+            # Interactive doctor still fails on missing profile / missing Playwright Extension.
+            with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(doctor.main(), 1)
+                self.assertIn("FAIL unpaired Playwright Extension files present", out.getvalue())
+                self.assertIn("FAIL removed profile exists", out.getvalue())
+
+            # Both new update.sh (MCL_DOCTOR_UPDATE) and older update.sh (MCL_UPDATE_LOCKED) warn instead of rolling back.
+            for env_key in ("MCL_DOCTOR_UPDATE", "MCL_UPDATE_LOCKED"):
+                with (self.subTest(env_key=env_key),
+                      patch.dict(os.environ, {**self.env, env_key: "1"}, clear=True),
+                      contextlib.redirect_stdout(io.StringIO()) as out):
+                    self.assertEqual(doctor.main(), 0, out.getvalue())
+                    self.assertIn("OK   paired Playwright Extension files present", out.getvalue())
+                    self.assertIn("WARN unpaired Playwright Extension not installed", out.getvalue())
+                    self.assertIn("WARN removed profile missing", out.getvalue())
+                    self.assertNotIn("FAIL ", out.getvalue())
+
+            # Broken runtime managed by update.sh still fails and triggers rollback.
+            (data / "deps/node_modules/@playwright/mcp/package.json").unlink()
+            with (patch.dict(os.environ, {**self.env, "MCL_DOCTOR_UPDATE": "1"}, clear=True),
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(doctor.main(), 1)
+                self.assertIn("FAIL @playwright/mcp 0.0.85", out.getvalue())

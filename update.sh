@@ -35,6 +35,26 @@ PY="$(find_python)" || {
     exit 1
 }
 
+# Include the recorded Node directory so launchd runs (which have a minimal PATH) can run
+# Node-backed staged tests and npm even when Node lives outside Homebrew/system paths.
+NODE_BIN_DIR="$("$PY" -I -B -c '
+import json, os, pathlib, sys
+rt = pathlib.Path(sys.argv[1]) / "runtime.json"
+if rt.is_file():
+    try:
+        node = json.loads(rt.read_text()).get("node", "")
+        if node and os.access(node, os.X_OK):
+            print(pathlib.Path(node).parent)
+    except Exception:
+        pass
+' "$DATA_DIR" 2>/dev/null || true)"
+if [ -n "$NODE_BIN_DIR" ] && [ -d "$NODE_BIN_DIR" ]; then
+    case ":${PATH:-}:" in
+        *":$NODE_BIN_DIR:"*) ;;
+        *) PATH="$NODE_BIN_DIR${PATH:+:$PATH}"; export PATH ;;
+    esac
+fi
+
 log_msg() {
     ts="$(date '+%Y-%m-%dT%H:%M:%S%z')"
     printf '[%s] %s\n' "$ts" "$1" >> "$LOG_FILE"
@@ -251,7 +271,7 @@ client_sync.apply(client_sync.plan(cfg, settings.lanes(cfg)))
 
 run_doctor() {
     # Keep doctor's FAIL lines (and errors) in the log so a rollback is explainable.
-    DOCTOR_OUT=$(MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}" 2>&1) && return 0
+    DOCTOR_OUT=$(MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" MCL_DOCTOR_UPDATE=1 "${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}" 2>&1) && return 0
     printf '%s\n' "$DOCTOR_OUT" | grep -vE '^(OK|INFO|WARN) ' | tail -n 10 >> "$LOG_FILE"
     return 1
 }

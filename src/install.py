@@ -188,7 +188,38 @@ def ensure_peekaboo_permissions(paths, runner=subprocess.run, sleep_fn=time.slee
     return True
 
 
-def install_engines(stage):
+DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def _recorded_node(data_dir=None):
+    runtime = (Path(data_dir) if data_dir is not None else DATA) / "runtime.json"
+    if not runtime.is_file():
+        return None
+    try:
+        node = json.loads(runtime.read_text(encoding="utf-8")).get("node")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return str(node) if isinstance(node, str) and node else None
+
+
+def _npm_command_and_env(node=None, *, data_dir=None, base_env=None):
+    """Resolve npm and PATH so launchd updates find non-default Node installs (nvm, ~/.local, etc.)."""
+    env = dict(os.environ if base_env is None else base_env)
+    recorded = node or _recorded_node(data_dir)
+    if recorded and os.access(recorded, os.X_OK):
+        node_dir = Path(recorded).parent
+        sibling = node_dir / "npm"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            dir_str = str(node_dir)
+            parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+            if dir_str not in parts:
+                env["PATH"] = os.pathsep.join([dir_str, *parts]) if parts else dir_str
+            return str(sibling), env
+    npm = shutil.which("npm", path=env.get("PATH"))
+    return npm or "npm", env
+
+
+def install_engines(stage, node=None):
     lock = ROOT / "deps/package-lock.json"
     patch = ROOT / "src/ensure-patchright-background.py"
     version = hashlib.sha256(lock.read_bytes() + patch.read_bytes()).hexdigest()[:16]
@@ -197,7 +228,8 @@ def install_engines(stage):
     if not (dest / bundle_path).is_file():  # missing, or damaged (files deleted): build it again
         work = stage / "engines"
         shutil.copytree(ROOT / "deps", work)
-        subprocess.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=work, check=True)
+        npm, npm_env = _npm_command_and_env(node)
+        subprocess.run([npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=work, env=npm_env, check=True)
         subprocess.run([sys.executable, "-I", str(patch), str(work / bundle_path)], check=True)
         if dest.is_symlink():
             raise ValueError(f"Refusing symlinked engines directory: {dest}")
@@ -656,14 +688,20 @@ def ensure_helper_accessibility(
     return False
 
 
-def install_launchd_agent():
+def install_launchd_agent(node=None):
+    path_parts = DEFAULT_LAUNCHD_PATH.split(os.pathsep)
+    recorded = node or _recorded_node()
+    if recorded:
+        node_dir = str(Path(recorded).parent)
+        if node_dir and node_dir not in path_parts:
+            path_parts.insert(0, node_dir)
     plist = {
         "Label": LAUNCHD_LABEL,
         "ProgramArguments": ["/bin/sh", str(CURRENT / "update.sh")],
         "RunAtLoad": True,
         "StartInterval": 21600,
         "EnvironmentVariables": {
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": os.pathsep.join(path_parts),
         },
         "StandardOutPath": str(DATA / "autoupdate.stdout.log"),
         "StandardErrorPath": str(DATA / "autoupdate.stderr.log"),
